@@ -1,0 +1,463 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Forecast Fusion: 7-Day ML Weather Engine</title>
+    <!-- Load Tailwind CSS for modern, responsive styling -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <!-- Load Chart.js for plotting -->
+    <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.min.js"></script>
+    
+    <style>
+        /* Custom styles for a modern look */
+        @import url('https://fonts.googleapis.com/css2?family=Inter:wght@100..900&display=swap');
+        body {
+            font-family: 'Inter', sans-serif;
+            background-color: #f7f9fb; /* Light background */
+        }
+        .card {
+            transition: transform 0.2s, box-shadow 0.2s;
+        }
+        .card:hover {
+            transform: translateY(-3px);
+            box-shadow: 0 10px 15px rgba(0, 0, 0, 0.1);
+        }
+        .temp-max { color: #ef4444; } /* Red for Max Temp */
+        .temp-min { color: #3b82f6; } /* Blue for Min Temp */
+        .rain-prob { color: #10b981; } /* Green for Rain Prob */
+    </style>
+</head>
+<body class="min-h-screen p-4 md:p-8 flex flex-col items-center">
+
+    <div class="w-full max-w-4xl bg-white shadow-2xl rounded-xl p-6 md:p-10">
+        <header class="text-center mb-8">
+            <h1 class="text-3xl md:text-4xl font-extrabold text-gray-800 tracking-tight">
+                Forecast Fusion: 7-Day ML Weather Engine
+            </h1>
+            <p class="text-gray-500 mt-2">
+                Compare predictions from LSTM and GRU models for major Indian cities.
+            </p>
+        </header>
+
+        <!-- Model Selection -->
+        <div class="mb-6 flex justify-center space-x-6 p-4 bg-gray-100 rounded-lg shadow-inner">
+            <label class="flex items-center space-x-2 text-gray-700 font-medium">
+                <input type="radio" name="model_selector" value="LSTM" checked
+                       class="text-blue-600 focus:ring-blue-500 h-4 w-4">
+                <span>LSTM (Higher Memory)</span>
+            </label>
+            <label class="flex items-center space-x-2 text-gray-700 font-medium">
+                <input type="radio" name="model_selector" value="GRU"
+                       class="text-green-600 focus:ring-green-500 h-4 w-4">
+                <span>GRU (Faster, Simpler)</span>
+            </label>
+        </div>
+
+        <!-- Location Input and Search -->
+        <div class="mb-8 flex flex-col sm:flex-row gap-2">
+            <input
+                type="text"
+                id="location-input"
+                placeholder="Enter City (e.g., Delhi, Mumbai, Bengaluru)"
+                class="flex-grow p-3 border border-gray-300 rounded-lg focus:ring-blue-500 focus:border-blue-500 transition duration-150"
+                onkeydown="if(event.key === 'Enter') fetchForecastsAndPlot()"
+            />
+            
+            <!-- DUAL BUTTONS -->
+            <button
+                id="forecast-single-button"
+                onclick="fetchSingleForecast()"
+                class="bg-blue-600 hover:bg-blue-700 text-white font-semibold py-3 px-4 rounded-lg shadow-md transition duration-150 ease-in-out transform hover:scale-105 active:scale-100"
+            >
+                Forecast
+            </button>
+            <button
+                id="compare-button"
+                onclick="fetchForecastsAndPlot()"
+                class="bg-gray-700 hover:bg-gray-800 text-white font-semibold py-3 px-4 rounded-lg shadow-md transition duration-150 ease-in-out transform hover:scale-105 active:scale-100"
+            >
+                Compare Models
+            </button>
+            <!-- END DUAL BUTTONS -->
+
+        </div>
+
+        <!-- Loading Indicator / Message Box -->
+        <div id="status-message" class="text-center p-3 mb-6 hidden bg-yellow-100 text-yellow-800 border-l-4 border-yellow-500 rounded-md">
+            <!-- Dynamic message content will go here -->
+        </div>
+
+        <!-- Forecast Cards (Primary Results) -->
+        <div id="forecast-output" class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4 md:gap-6 mb-8">
+            <!-- Forecast cards will be dynamically inserted here -->
+        </div>
+
+        <!-- Chart Comparison Area (Secondary Result) -->
+        <!-- FIX: Added ID and 'hidden' class to control visibility -->
+        <div id="chart-container" class="p-4 border rounded-lg shadow-md w-full bg-white hidden">
+            <h2 class="text-xl font-bold text-gray-800 mb-4 text-center">7-Day Temperature Comparison</h2>
+            
+            <div class="relative h-80">
+                 <canvas id="tempComparisonChart" class="h-full w-full"></canvas>
+            </div>
+        </div>
+        
+        <!-- Placeholder for Footer -->
+        <footer class="mt-10 text-center text-sm text-gray-400">
+            <p>Model trained on multi-city Indian meteorological data.</p>
+        </footer>
+    </div>
+
+    <script>
+        const forecastOutput = document.getElementById('forecast-output');
+        const statusMessage = document.getElementById('status-message');
+        const locationInput = document.getElementById('location-input');
+        const forecastButton = document.getElementById('forecast-single-button'); 
+        const compareButton = document.getElementById('compare-button'); 
+        const chartContainer = document.getElementById('chart-container'); // Get the new container element
+        const API_URL = 'http://127.0.0.1:5000/predict-weather';
+
+        let chartInstance = null;
+        let lastLSTMForecast = null;
+        let lastGRUForecast = null;
+
+        // Helper function to get the selected model type
+        function getSelectedModel() {
+            return document.querySelector('input[name="model_selector"]:checked').value;
+        }
+
+        // Helper function to format the date as "Mon, Oct 25"
+        const formatDate = (date) => {
+            return new Date(date).toLocaleDateString('en-US', {
+                weekday: 'short',
+                month: 'short',
+                day: 'numeric'
+            });
+        };
+
+        function hideStatus() {
+            statusMessage.classList.add('hidden');
+        }
+
+        function showStatus(message, type) {
+            statusMessage.textContent = message;
+            statusMessage.classList.remove('hidden', 'bg-yellow-100', 'bg-red-100', 'bg-green-100', 'text-yellow-800', 'text-red-800', 'text-green-800', 'border-yellow-500', 'border-red-500', 'border-green-500');
+
+            let bgColor, textColor, borderColor;
+            switch (type) {
+                case 'yellow':
+                    bgColor = 'bg-yellow-100';
+                    textColor = 'text-yellow-800';
+                    borderColor = 'border-yellow-500';
+                    break;
+                case 'red':
+                    bgColor = 'bg-red-100';
+                    textColor = 'text-red-800';
+                    borderColor = 'border-red-500';
+                    break;
+                case 'green':
+                    bgColor = 'bg-green-100';
+                    textColor = 'text-green-800';
+                    borderColor = 'border-green-500';
+                    break;
+            }
+
+            statusMessage.classList.add(bgColor, textColor, borderColor);
+            statusMessage.classList.remove('hidden');
+        }
+
+        function getWeatherIcon(condition) {
+            if (condition.includes('Sunny')) return '☀️';
+            if (condition.includes('Rainy')) return '🌧️';
+            if (condition.includes('Cloudy')) return '☁️';
+            return '❓';
+        }
+        
+        // --- FUNCTION 1: FETCH ONLY ONE MODEL (FOR FORECAST BUTTON) ---
+        async function fetchSingleForecast() {
+            const location = locationInput.value;
+            const modelName = getSelectedModel();
+
+            forecastButton.disabled = true;
+            compareButton.disabled = true;
+            forecastOutput.innerHTML = '';
+            
+            // Hide chart immediately when fetching single forecast
+            chartContainer.classList.add('hidden');
+            
+            showStatus(`Fetching prediction using ${modelName} for ${location}...`, 'yellow');
+
+            try {
+                const response = await fetch(API_URL, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ location: location, model_name: modelName })
+                });
+
+                if (!response.ok) {
+                    const errorData = await response.json();
+                    throw new Error(`${modelName} Error: ${errorData.error || 'Failed to connect.'}`);
+                }
+                const result = await response.json();
+                
+                // Store the result in the corresponding memory variable
+                if (modelName === 'LSTM') {
+                    lastLSTMForecast = result.forecast;
+                } else {
+                    lastGRUForecast = result.forecast;
+                }
+
+                // Render the cards immediately
+                renderForecast(result.forecast, modelName);
+                
+                setTimeout(hideStatus, 100); 
+
+            } catch (error) {
+                console.error("Single Forecast Error:", error);
+                showStatus(`Prediction Error: ${error.message}`, 'red');
+            } finally {
+                forecastButton.disabled = false;
+                compareButton.disabled = false;
+            }
+        }
+        
+        // --- FUNCTION 2: FETCH BOTH MODELS AND PLOT (FOR COMPARE BUTTON) ---
+        async function fetchForecastsAndPlot() {
+            const location = locationInput.value;
+            forecastButton.disabled = true;
+            compareButton.disabled = true;
+            forecastOutput.innerHTML = '';
+            
+            showStatus(`Fetching LSTM and GRU predictions for ${location}...`, 'yellow');
+            
+            // Ensure the chart container is visible when comparing
+            chartContainer.classList.remove('hidden');
+
+            try {
+                // 1. Fetch LSTM Prediction
+                const responseLSTM = await fetch(API_URL, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ location: location, model_name: 'LSTM' })
+                });
+
+                if (!responseLSTM.ok) {
+                    const errorData = await responseLSTM.json();
+                    throw new Error(`LSTM Error: ${errorData.error || 'Failed to connect.'}`);
+                }
+                const resultLSTM = await responseLSTM.json();
+                lastLSTMForecast = resultLSTM.forecast;
+
+                // 2. Fetch GRU Prediction
+                showStatus(`Fetched LSTM data. Now fetching GRU data...`, 'yellow');
+                const responseGRU = await fetch(API_URL, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ location: location, model_name: 'GRU' })
+                });
+
+                if (!responseGRU.ok) {
+                    const errorData = await responseGRU.json();
+                    throw new Error(`GRU Error: ${errorData.error || 'Failed to connect.'}`);
+                }
+                const resultGRU = await responseGRU.json();
+                lastGRUForecast = resultGRU.forecast;
+
+                // 3. Render the currently selected model's cards
+                const currentModel = getSelectedModel();
+                const forecastToDisplay = currentModel === 'GRU' ? lastGRUForecast : lastLSTMForecast;
+                renderForecast(forecastToDisplay, currentModel);
+
+                // 4. Plot the results
+                renderComparisonChart(location, lastLSTMForecast, lastGRUForecast);
+                
+                setTimeout(hideStatus, 100); 
+
+            } catch (error) {
+                console.error("Comparison Error:", error);
+                showStatus(`Prediction Error: ${error.message}`, 'red');
+                // Hide chart if comparison fails
+                chartContainer.classList.add('hidden');
+            } finally {
+                forecastButton.disabled = false;
+                compareButton.disabled = false;
+            }
+        }
+
+        // --- FUNCTION 3: Quick switch between fetched forecasts (called on radio button change) ---
+        function viewSelectedForecast() {
+            const selectedModel = getSelectedModel();
+            
+            // Hide the chart display when switching views
+            chartContainer.classList.add('hidden');
+
+            if (selectedModel === 'LSTM' && lastLSTMForecast) {
+                renderForecast(lastLSTMForecast, 'LSTM');
+                hideStatus();
+            } else if (selectedModel === 'GRU' && lastGRUForecast) {
+                renderForecast(lastGRUForecast, 'GRU');
+                hideStatus();
+            } else {
+                // If data isn't fetched yet, prompt the user to fetch it
+                showStatus('Please click "Forecast" or "Compare Models" first to fetch the data!', 'red');
+            }
+        }
+
+
+        // --- FUNCTION: Render the comparison chart ---
+        function renderComparisonChart(city, lstm_data, gru_data) {
+            if (chartInstance) {
+                chartInstance.destroy();
+            }
+
+            const dates = lstm_data.map(day => formatDate(day.date));
+            
+            // Extract Max and Min Temp data points for both models
+            const lstmMaxTemp = lstm_data.map(day => Math.round(day.maxTemp));
+            const lstmMinTemp = lstm_data.map(day => Math.round(day.minTemp));
+            const gruMaxTemp = gru_data.map(day => Math.round(day.maxTemp));
+            const gruMinTemp = gru_data.map(day => Math.round(day.minTemp));
+
+            const ctx = document.getElementById('tempComparisonChart').getContext('2d');
+            chartInstance = new Chart(ctx, {
+                type: 'line',
+                data: {
+                    labels: dates,
+                    datasets: [
+                        {
+                            label: 'LSTM Max (°C)',
+                            data: lstmMaxTemp,
+                            borderColor: 'rgb(239, 68, 68, 0.8)', // Red
+                            backgroundColor: 'rgba(239, 68, 68, 0.1)',
+                            fill: false,
+                            tension: 0.3
+                        },
+                        {
+                            label: 'GRU Max (°C)',
+                            data: gruMaxTemp,
+                            borderColor: 'rgb(19, 180, 100, 0.8)', // Green
+                            backgroundColor: 'rgba(19, 180, 100, 0.1)',
+                            fill: false,
+                            tension: 0.3
+                        },
+                        {
+                            label: 'LSTM Min (°C)',
+                            data: lstmMinTemp,
+                            borderColor: 'rgb(59, 130, 246, 0.8)', // Blue
+                            backgroundColor: 'rgba(59, 130, 246, 0.1)',
+                            fill: false,
+                            tension: 0.3,
+                            borderDash: [5, 5] // Dashed line for Min
+                        },
+                        {
+                            label: 'GRU Min (°C)',
+                            data: gruMinTemp,
+                            borderColor: 'rgb(107, 114, 128, 0.8)', // Gray
+                            backgroundColor: 'rgba(107, 114, 128, 0.1)',
+                            fill: false,
+                            tension: 0.3,
+                            borderDash: [5, 5] // Dashed line for Min
+                        }
+                    ]
+                },
+                options: {
+                    responsive: true,
+                    maintainAspectRatio: false,
+                    plugins: {
+                        title: {
+                            display: true,
+                            text: `Predicted Temperatures for ${city}`
+                        },
+                        legend: {
+                            position: 'bottom',
+                        }
+                    },
+                    scales: {
+                        y: {
+                            title: {
+                                display: true,
+                                text: 'Temperature (°C)'
+                            },
+                            min: 0 
+                        }
+                    }
+                }
+            });
+        }
+
+
+        // 3. Function to dynamically create and display the cards
+        function renderForecast(data, model_name) {
+            forecastOutput.innerHTML = ''; 
+
+            data.forEach((day, index) => {
+                const isToday = index === 0;
+                const dayLabel = isToday ? 'Today' : formatDate(day.date);
+                const bgColor = isToday ? 'bg-indigo-50 border-indigo-200' : 'bg-white border-gray-100';
+                
+                const maxTempDisplay = Math.round(day.maxTemp);
+                const minTempDisplay = Math.round(day.minTemp);
+                const rainProbDisplay = Math.round(day.rainProb);
+
+                const cardHTML = `
+                    <div class="card p-4 rounded-xl border-2 shadow-sm flex flex-col items-center text-center ${bgColor}">
+                        <!-- Day/Date -->
+                        <div class="text-xl font-bold text-gray-700 mb-2 ${isToday ? 'text-indigo-600' : ''}">
+                            ${dayLabel}
+                            ${isToday ? `<span class="text-xs font-normal text-gray-500 block">(${model_name} Used)</span>` : ''}
+                        </div>
+
+                        <!-- Weather Icon -->
+                        <div class="text-5xl my-2">
+                            ${getWeatherIcon(day.condition)}
+                        </div>
+
+                        <!-- Main Prediction -->
+                        <p class="text-sm font-semibold text-gray-600 mb-4">${day.condition}</p>
+
+                        <!-- Key Metrics -->
+                        <div class="w-full space-y-1 mt-auto">
+                            <!-- Max Temp -->
+                            <div class="flex justify-between items-center text-gray-700 text-sm">
+                                <span class="flex items-center">
+                                    <svg class="w-4 h-4 mr-1 temp-max" fill="none" stroke="currentColor" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M17.657 16.657L13.414 20.9a1.998 1.998 0 01-2.827 0l-4.244-4.243a8 8 0 1111.314 0z"></path><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 11a3 3 0 11-6 0 3 3 0 016 0z"></path></svg>
+                                    Max
+                                </span>
+                                <span class="font-bold temp-max">${maxTempDisplay}°C</span>
+                            </div>
+
+                            <!-- Min Temp -->
+                            <div class="flex justify-between items-center text-gray-700 text-sm">
+                                <span class="flex items-center">
+                                    <svg class="w-4 h-4 mr-1 temp-min" fill="none" stroke="currentColor" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M17.657 16.657L13.414 20.9a1.998 1.998 0 01-2.827 0l-4.244-4.243a8 8 0 1111.314 0z"></path><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 11a3 3 0 11-6 0 3 3 0 016 0z"></path></svg>
+                                    Min
+                                </span>
+                                <span class="font-bold temp-min">${minTempDisplay}°C</span>
+                            </div>
+
+                            <!-- Probability of Rain -->
+                            <div class="flex justify-between items-center text-gray-700 text-sm">
+                                <span class="flex items-center">
+                                    <svg class="w-4 h-4 mr-1 rain-prob" fill="none" stroke="currentColor" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M14 10a2 2 0 00-2 2v2a2 2 0 002 2h2a2 2 0 002-2v-2a2 2 0 00-2-2h-2z"></path><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M8 10V6a2 2 0 012-2h2a2 2 0 012 2v4M4 14v4a2 2 0 002 2h4a2 2 0 002-2v-4"></path></svg>
+                                    Rain Prob
+                                </span>
+                                <span class="font-bold rain-prob">${rainProbDisplay}%</span>
+                            </div>
+                        </div>
+                    </div>
+                `;
+                forecastOutput.innerHTML += cardHTML;
+            });
+        }
+
+        window.onload = () => {
+             // Attach listener to radio buttons once on load to quickly render cards
+            document.querySelectorAll('input[name="model_selector"]').forEach(radio => {
+                radio.addEventListener('change', viewSelectedForecast);
+            });
+             showStatus('Enter a city name and click "Forecast" or "Compare Models". Try Delhi or Mumbai.', 'yellow');
+        }
+    </script>
+</body>
+</html>
